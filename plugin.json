@@ -1,0 +1,6 @@
+{
+  "name": "restaurant-risk",
+  "version": "1.0.0",
+  "description": "Restaurant chain inspection risk: worst-first locations, native grades, alerts, WRF v1 rosters.",
+  "mcpServers": "./mcp.json"
+}
