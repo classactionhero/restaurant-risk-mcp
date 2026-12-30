@@ -39,7 +39,7 @@ consultants, insurers doing book reviews.
 
 API.market and MCPize listings (copy in MARKETPLACES.md), the
 official MCP Registry, and direct outreach drafts to food-safety
-consultants (drafts staged only, no sends without Jordan's yes).
+consultants (drafts staged only, no sends without the owner's yes).
 
 ## Kill criterion
 
