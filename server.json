@@ -1,9 +1,9 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "app.classactionhero/restaurant-risk",
-  "description": "Restaurant chain inspection risk: worst-first locations, native grades, alerts, WRF v1 rosters.",
+  "description": "Restaurant health inspection scores and grades by location: chain risk, worst locations first.",
   "title": "Restaurant Chain Inspection Risk",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "websiteUrl": "https://restaurant-risk-mcp.jzeichner.workers.dev/",
   "remotes": [
     {
