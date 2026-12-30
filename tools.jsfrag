@@ -1,0 +1,257 @@
+// === TOOLS (per-server) ==============================================
+const TOOLS = {
+  chain_report: {
+    title: "Chain Report (Worst-First)",
+    description: "Build the operator view for one restaurant chain: every location found in the covered cities, ranked worst-first by normalized inspection risk, with the latest native city result, critical violation counts and a chain verdict line first. Use this when an operator, franchisee or food-safety consultant asks how a whole chain is doing, not just one store.",
+    example: 'chain_report with {"chain":"McDonald\'s"}',
+    inputSchema: { type: "object", properties: { chain: { type: "string" }, city: { type: "string", enum: ["nyc", "chicago", "austin", "sf", "all"] } }, required: ["chain"] },
+    outputSchema: envelopeSchema({ verdict: { type: "string" }, locations: { type: "array" } }, ["verdict", "locations"]),
+    annotations: READ_ONLY,
+    async run(args, data) {
+      const chain = String(args.chain || "").trim();
+      if (!chain) return toolError("chain is required: pass the chain or brand name, for example McDonald's.");
+      const cities = resolveCities(args.city);
+      if (!cities) return toolError(`Unknown city ${args.city}. Valid: nyc, chicago, austin, sf, all.`);
+      const chainNorm = normalizeName(chain);
+      const term = likeTerm(chain);
+      const all = [];
+      const notes = [];
+      for (const key of cities) {
+        const c = CITIES[key];
+        try {
+          const rows = await soda(c, {
+            "$select": c.select,
+            "$where": `${nameClause(c, chain)} AND ${c.dateField} <= '${todayISO()}T23:59:59'`,
+            "$order": `${c.dateField} DESC`,
+            "$limit": "2000",
+          });
+          const locs = groupLocations(key, rows).filter((l) => chainMatches(l.name, chainNorm));
+          all.push(...locs);
+          if (rows.length >= 2000) notes.push(`${c.city}: row cap reached, location list may be partial for very large chains.`);
+        } catch (e) {
+          notes.push(`${c.city}: query failed (${e.message}).`);
+        }
+      }
+      all.sort((a, b) => riskRank(b.risk_verdict) - riskRank(a.risk_verdict) || String(b.latest_inspection_date).localeCompare(String(a.latest_inspection_date)));
+      const passing = all.filter((l) => l.risk_verdict === "LOW").length;
+      const pct = all.length ? Math.round((passing / all.length) * 100) : 0;
+      const worst = all[0];
+      const verdict = all.length
+        ? `CHAIN VERDICT: ${all.length} locations of "${chain}" found across ${cities.map((k) => CITIES[k].city).join(", ")}; ${pct}% at LOW risk (passing) on their latest inspection; worst location: ${worst.name} at ${worst.address} (${CITIES[worst.city].city}, ${worst.risk_verdict}, ${worst.native_result}, inspected ${worst.latest_inspection_date}). Ranked worst-first below.`
+        : `CHAIN VERDICT: no locations matching "${chain}" found in ${cities.map((k) => CITIES[k].city).join(", ")}. This is an honest empty result: the chain may operate under different DBA names, or have no locations in the covered cities.`;
+      return dataResult({ verdict, chain, locations_found: all.length, percent_low_risk: all.length ? pct : null, worst_location: worst || null, locations: all.slice(0, 25), truncated: all.length > 25, notes, coverage: cities.map((k) => coverageLine(data, k)) }, data);
+    },
+  },
+  location_history: {
+    title: "Location Inspection History and Trend",
+    description: "Return the inspection timeline for one location (match by name fragment, optionally narrowed by address fragment) in one city, with a trend verdict of IMPROVING, STABLE or WORSENING computed from the actual inspection sequence, and every native city result shown verbatim. Use this when someone asks whether a specific store is getting better or worse.",
+    example: 'location_history with {"city":"chicago","name":"Portillo\'s","address":"100 W Ontario"}',
+    inputSchema: { type: "object", properties: { city: { type: "string", enum: ["nyc", "chicago", "austin", "sf"] }, name: { type: "string" }, address: { type: "string" } }, required: ["city"] },
+    outputSchema: envelopeSchema({ verdict: { type: "string" }, inspections: { type: "array" } }, ["verdict", "inspections"]),
+    annotations: READ_ONLY,
+    async run(args, data) {
+      const cities = resolveCities(args.city);
+      if (!cities || cities.length !== 1) return toolError("city is required and must be one of: nyc, chicago, austin, sf.");
+      const key = cities[0];
+      const c = CITIES[key];
+      if (!args.name && !args.address) return toolError("Pass a name fragment or an address fragment to identify the location.");
+      const clauses = [`${c.dateField} <= '${todayISO()}T23:59:59'`];
+      if (args.name) clauses.push(nameClause(c, args.name));
+      let rows;
+      try {
+        rows = await soda(c, { "$select": c.select, "$where": clauses.join(" AND "), "$order": `${c.dateField} DESC`, "$limit": "2000" });
+      } catch (e) { return toolError(`Socrata query failed for ${c.city}: ${e.message}`); }
+      if (args.address) {
+        const frag = normalizeName(args.address);
+        rows = rows.filter((r) => normalizeName(addressOf(key, r)).includes(frag) || String(addressOf(key, r)).toUpperCase().includes(String(args.address).toUpperCase()));
+      }
+      if (args.name) {
+        const n = normalizeName(args.name);
+        rows = rows.filter((r) => chainMatches(nameOf(key, r), n) || normalizeName(nameOf(key, r)).includes(n));
+      }
+      if (!rows.length) return dataResult({ verdict: `No inspections found in ${c.city} matching that name or address. Honest empty result: check the spelling, try a shorter name fragment, or try another covered city.`, city: key, inspections: [], trend: null, coverage: coverageLine(data, key) }, data);
+      // Pick the single best-matching location (most rows).
+      const locs = groupLocations(key, rows);
+      locs.sort((a, b) => b.inspections_on_record - a.inspections_on_record);
+      const loc = locs[0];
+      const locRows = rows.filter((r) => `${r[c.idField] || nameOf(key, r)}|${addressOf(key, r)}` === loc.location_id);
+      const byDate = new Map();
+      for (const r of locRows) {
+        const d = String(r.inspection_date || "").slice(0, 10);
+        if (!byDate.has(d)) byDate.set(d, []);
+        byDate.get(d).push(r);
+      }
+      const inspections = [...byDate.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([d, rs]) => {
+        const head = rs[0];
+        let critical = null;
+        if (key === "nyc") critical = rs.filter((r) => String(r.critical_flag || "").toLowerCase() === "critical").length;
+        return { date: d, native_result: nativeResult(key, head), risk_verdict: riskFor(key, head), critical_violations: critical };
+      });
+      let trend = "STABLE";
+      let trendNote = "Risk is broadly unchanged across the recorded inspections.";
+      if (inspections.length < 2) {
+        trendNote = "Only one inspection on record for this location, so no trend can be computed yet.";
+      } else {
+        const first = trendRisk(key, locRows.filter((r) => String(r.inspection_date).slice(0, 10) === inspections[0].date)[0]);
+        const last = trendRisk(key, locRows.filter((r) => String(r.inspection_date).slice(0, 10) === inspections[inspections.length - 1].date)[0]);
+        const diff = last - first;
+        const th = trendThreshold(key);
+        if (diff <= -th) { trend = "IMPROVING"; trendNote = "Latest inspections carry meaningfully less risk than the earliest on record."; }
+        else if (diff >= th) { trend = "WORSENING"; trendNote = "Latest inspections carry meaningfully more risk than the earliest on record."; }
+      }
+      return dataResult({ verdict: `TREND ${trend}: ${loc.name} at ${loc.address} (${c.city}) has ${inspections.length} inspections on record, latest ${loc.latest_inspection_date} at ${loc.risk_verdict} risk (${loc.native_result}). ${trendNote}`, city: key, location: loc, trend, inspections, other_matching_locations: locs.slice(1, 6).map((l) => ({ name: l.name, address: l.address, latest_inspection_date: l.latest_inspection_date, risk_verdict: l.risk_verdict })), coverage: coverageLine(data, key) }, data);
+    },
+  },
+  inspection_search: {
+    title: "Search Inspections by Name or Zip",
+    description: "Search one city (or all covered cities) for restaurants by name fragment or by 5-digit zip code, returning each location's latest inspection with its native city result and normalized risk verdict. Use this for quick lookups and to discover the exact locations a chain_report or location_history call should target. San Francisco publishes no zip field, so zip search there returns a clear notice.",
+    example: 'inspection_search with {"city":"nyc","query":"Shake Shack","limit":10}',
+    inputSchema: { type: "object", properties: { city: { type: "string", enum: ["nyc", "chicago", "austin", "sf", "all"] }, query: { type: "string" }, limit: { type: "number" } }, required: ["query"] },
+    outputSchema: envelopeSchema({ verdict: { type: "string" }, locations: { type: "array" } }, ["verdict", "locations"]),
+    annotations: READ_ONLY,
+    async run(args, data) {
+      const q = String(args.query || "").trim();
+      if (!q) return toolError("query is required: a name fragment or a 5-digit zip code.");
+      const cities = resolveCities(args.city);
+      if (!cities) return toolError(`Unknown city ${args.city}. Valid: nyc, chicago, austin, sf, all.`);
+      const limit = Math.min(Math.max(parseInt(args.limit || "10", 10) || 10, 1), 50);
+      const isZip = /^\d{5}$/.test(q);
+      const all = [];
+      const notes = [];
+      for (const key of cities) {
+        const c = CITIES[key];
+        let where;
+        if (isZip) {
+          if (!c.zipField) { notes.push(`${c.city}: the dataset publishes no zip field, so zip search is unavailable there; search by name instead.`); continue; }
+          where = `${c.zipField} like '${escSoql(q)}%' AND ${c.dateField} <= '${todayISO()}T23:59:59'`;
+        } else {
+          where = `${nameClause(c, q)} AND ${c.dateField} <= '${todayISO()}T23:59:59'`;
+        }
+        try {
+          const rows = await soda(c, { "$select": c.select, "$where": where, "$order": `${c.dateField} DESC`, "$limit": "1000" });
+          let locs = groupLocations(key, rows);
+          if (!isZip) { const n = normalizeName(q); locs = locs.filter((l) => chainMatches(l.name, n) || normalizeName(l.name).includes(n)); }
+          all.push(...locs);
+        } catch (e) { notes.push(`${c.city}: query failed (${e.message}).`); }
+      }
+      all.sort((a, b) => riskRank(b.risk_verdict) - riskRank(a.risk_verdict) || String(b.latest_inspection_date).localeCompare(String(a.latest_inspection_date)));
+      return dataResult({ verdict: all.length ? `${all.length} locations matched "${q}" across ${cities.map((k) => CITIES[k].city).join(", ")}; showing ${Math.min(limit, all.length)} latest inspections, worst-first.` : `No locations matched "${q}" in ${cities.map((k) => CITIES[k].city).join(", ")}. Honest empty result: try a shorter name fragment or another city.`, query: q, count: all.length, locations: all.slice(0, limit), notes, coverage: cities.map((k) => coverageLine(data, k)) }, data);
+    },
+  },
+  risk_alerts: {
+    title: "Risk Alerts Since a Date",
+    description: "List new inspection failures, closures and high-risk results since a given date, for one city or one chain across all covered cities. This is the alert shape an operator would subscribe to: what went wrong, where, and when, with native city results verbatim. Use this for monitoring, weekly risk reviews and pre-audit sweeps.",
+    example: 'risk_alerts with {"city":"nyc","since":"2026-12-01"}',
+    inputSchema: { type: "object", properties: { city: { type: "string", enum: ["nyc", "chicago", "austin", "sf", "all"] }, chain: { type: "string" }, since: { type: "string" }, limit: { type: "number" } }, required: [] },
+    outputSchema: envelopeSchema({ verdict: { type: "string" }, alerts: { type: "array" } }, ["verdict", "alerts"]),
+    annotations: READ_ONLY,
+    async run(args, data) {
+      const since = /^\d{4}-\d{2}-\d{2}$/.test(String(args.since || "")) ? String(args.since) : new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
+      const cities = resolveCities(args.city);
+      if (!cities) return toolError(`Unknown city ${args.city}. Valid: nyc, chicago, austin, sf, all.`);
+      const limit = Math.min(Math.max(parseInt(args.limit || "25", 10) || 25, 1), 100);
+      const chainNorm = args.chain ? normalizeName(args.chain) : null;
+      const failClauses = {
+        nyc: `(upper(action) like '%CLOSED BY DOHMH%' OR grade='C')`,
+        chicago: `(results='Fail' OR results='Out of Business')`,
+        austin: `score < 70`,
+        sf: `(facility_rating_status='Closure' OR facility_rating_status='Conditional Pass')`,
+      };
+      const alerts = [];
+      const notes = [];
+      for (const key of cities) {
+        const c = CITIES[key];
+        const clauses = [`${c.dateField} >= '${since}T00:00:00'`, `${c.dateField} <= '${todayISO()}T23:59:59'`, failClauses[key]];
+        if (chainNorm) clauses.push(nameClause(c, args.chain));
+        try {
+          const rows = await soda(c, { "$select": c.select, "$where": clauses.join(" AND "), "$order": `${c.dateField} DESC`, "$limit": "1000" });
+          let locs = groupLocations(key, rows);
+          if (chainNorm) locs = locs.filter((l) => chainMatches(l.name, chainNorm));
+          for (const l of locs) {
+            l.alert_type = key === "sf" && /conditional/i.test(l.native_result) ? "CONDITIONAL PASS" : key === "austin" ? "FAILING SCORE" : /closed|closure|out of business/i.test(l.native_result) ? "CLOSURE" : "FAILURE";
+          }
+          alerts.push(...locs);
+        } catch (e) { notes.push(`${c.city}: query failed (${e.message}).`); }
+      }
+      alerts.sort((a, b) => String(b.latest_inspection_date).localeCompare(String(a.latest_inspection_date)));
+      const scope = args.chain ? `chain "${args.chain}"` : cities.map((k) => CITIES[k].city).join(", ");
+      return dataResult({ verdict: alerts.length ? `${alerts.length} new failure, closure or high-risk alerts since ${since} for ${scope}, most recent first. Worst offenders and closures are the operator action list.` : `No new failures, closures or high-risk results since ${since} for ${scope}. That is a clean window on the published data, not a guarantee: check jurisdiction_coverage for how current each city dataset is.`, since, scope, alert_count: alerts.length, alerts: alerts.slice(0, limit), notes, coverage: cities.map((k) => coverageLine(data, k)) }, data);
+    },
+  },
+  add_to_roster: {
+    title: "Add to Roster (WRF)",
+    description: "Validate one fleet_ref against this server's live data and return its canonical Watchlist Roster Format (WRF) v1 row, ready to save into a customer roster. Refs for a sibling server (license-roster or childcare) return a clean error naming the right server. Use this when an operator starts watching a specific restaurant location for grade drops, violation increases or status changes.",
+    example: 'add_to_roster with {"fleet_ref":"restaurant-risk:NYC:50104827"}',
+    inputSchema: { type: "object", properties: { fleet_ref: { type: "string" } }, required: ["fleet_ref"] },
+    outputSchema: envelopeSchema({ verdict: { type: "string" }, wrf_row: { type: "object" } }, ["verdict", "wrf_row"]),
+    annotations: READ_ONLY,
+    async run(args, data) {
+      const ref = String(args.fleet_ref || "").trim();
+      if (!ref) return toolError("fleet_ref is required, in the form restaurant-risk:<CITY>:<source_id>, for example restaurant-risk:NYC:50104827.");
+      const parsed = parseFleetRef(ref);
+      if (parsed.error) return toolError(parsed.error);
+      if (parsed.server !== "restaurant-risk") return toolError(`Wrong server: ${ref} belongs to the ${SIBLING_SERVERS[parsed.server]}. Add it to a roster there; this server only validates restaurant-risk refs.`);
+      const cityKey = CODE_CITY[String(parsed.segment || "").toUpperCase()];
+      if (!cityKey) return toolError(`Unknown city code "${parsed.segment}" in ${ref}. Valid city codes: NYC, CHI, ATX, SF.`);
+      let loc = null;
+      try { loc = await lookupLocation(cityKey, parsed.sourceId); } catch (e) { return toolError(`Lookup failed for ${ref}: ${e.message}`); }
+      if (!loc) return toolError(`No location with source id ${parsed.sourceId} exists in the ${CITIES[cityKey].city} dataset (${CITIES[cityKey].dataset}). The ref is well formed but not found; check the id or search with inspection_search.`);
+      return dataResult({ verdict: `ROSTER ROW READY: ${loc.name} at ${loc.address} (${CITIES[cityKey].city}), latest inspection ${loc.latest_inspection_date} at ${loc.risk_verdict} risk (${loc.native_result}). Watch events for this server: ${WRF_EVENTS.join(", ")}. Set roster_id to the customer id before saving.`, fleet_ref: loc.fleet_ref, wrf_row: loc.wrf_row, location: loc, coverage: coverageLine(data, cityKey) }, data);
+    },
+  },
+  check_roster: {
+    title: "Check Roster (WRF Verdict Table)",
+    description: "Check a whole Watchlist Roster Format (WRF) v1 roster in one call: pass an array of WRF rows or plain fleet_ref strings and get summary counts first, then one verdict row per entry with fleet_ref, display_name, verdict, as_of and source. Rows owned by a sibling server are reported as FOREIGN_REF with the owning server named, never dropped. A location verdict is its latest inspection verdict: normalized risk level plus the native city grade verbatim.",
+    example: 'check_roster with {"roster":["restaurant-risk:NYC:50104827","license-roster:TX-TDLR:1234567"]}',
+    inputSchema: { type: "object", properties: { roster: { type: "array", items: { type: ["string", "object"] } } }, required: ["roster"] },
+    outputSchema: envelopeSchema({ verdict: { type: "string" }, summary: { type: "object" }, rows: { type: "array" } }, ["verdict", "summary", "rows"]),
+    annotations: READ_ONLY,
+    async run(args, data) {
+      const roster = Array.isArray(args.roster) ? args.roster : null;
+      if (!roster) return toolError("roster is required: an array of WRF rows or fleet_ref strings.");
+      if (roster.length > 50) return toolError("Roster too large for one check: 50 entries max per call. Split the roster and check in batches.");
+      const rows = [];
+      const summary = { total: roster.length, checked_here: 0, foreign_ref: 0, not_found: 0, invalid_ref: 0, high: 0, medium: 0, low: 0 };
+      for (const item of roster) {
+        const ref = typeof item === "string" ? item : (item && item.entity && item.entity.fleet_ref) || (item && item.fleet_ref) || "";
+        const displayFromRow = item && item.entity ? item.entity.display_name : null;
+        const parsed = parseFleetRef(ref);
+        if (parsed.error) { summary.invalid_ref += 1; rows.push({ fleet_ref: ref || null, display_name: displayFromRow || null, verdict: "INVALID_REF", as_of: null, source: parsed.error }); continue; }
+        if (parsed.server !== "restaurant-risk") {
+          summary.foreign_ref += 1;
+          rows.push({ fleet_ref: ref, display_name: displayFromRow || null, verdict: "FOREIGN_REF", as_of: null, source: `Owned by the ${SIBLING_SERVERS[parsed.server]}; check this row there with the same roster. Not dropped.` });
+          continue;
+        }
+        const cityKey = CODE_CITY[String(parsed.segment || "").toUpperCase()];
+        if (!cityKey) { summary.invalid_ref += 1; rows.push({ fleet_ref: ref, display_name: displayFromRow || null, verdict: "INVALID_REF", as_of: null, source: `Unknown city code "${parsed.segment}". Valid: NYC, CHI, ATX, SF.` }); continue; }
+        let loc = null;
+        try { loc = await lookupLocation(cityKey, parsed.sourceId); } catch (e) { loc = null; }
+        if (!loc) { summary.not_found += 1; rows.push({ fleet_ref: ref, display_name: displayFromRow || null, verdict: "NOT_FOUND", as_of: null, source: coverageLine(data, cityKey) }); continue; }
+        summary.checked_here += 1;
+        if (loc.risk_verdict === "HIGH") summary.high += 1; else if (loc.risk_verdict === "MEDIUM") summary.medium += 1; else summary.low += 1;
+        rows.push({ fleet_ref: loc.fleet_ref, display_name: loc.name, verdict: `${loc.risk_verdict} risk: ${loc.native_result}`, as_of: loc.latest_inspection_date, source: coverageLine(data, cityKey) });
+      }
+      const verdict = `ROSTER CHECK: ${summary.total} rows: ${summary.checked_here} checked here (${summary.high} HIGH, ${summary.medium} MEDIUM, ${summary.low} LOW), ${summary.foreign_ref} FOREIGN_REF (owned by sibling servers, named per row), ${summary.not_found} NOT_FOUND, ${summary.invalid_ref} INVALID_REF. Summary first, per-row verdict table below.`;
+      return dataResult({ verdict, summary, rows }, data);
+    },
+  },
+  jurisdiction_coverage: {
+    title: "Jurisdiction Coverage",
+    description: "Report exactly which cities and datasets this server covers, with live row counts and the latest inspection date in each dataset, fetched from Socrata at call time. Use this before trusting any result, to judge freshness per city, or when an operator asks which markets are covered and which are not.",
+    example: 'jurisdiction_coverage with {}',
+    inputSchema: { type: "object", properties: {} },
+    outputSchema: envelopeSchema({ verdict: { type: "string" }, jurisdictions: { type: "array" } }, ["verdict", "jurisdictions"]),
+    annotations: READ_ONLY,
+    async run(args, data) {
+      const jurisdictions = CITY_KEYS.map((k) => {
+        const cov = (data.coverage || {})[k] || {};
+        const c = CITIES[k];
+        return { city_key: k, city: c.city, dataset_id: c.dataset, dataset_name: c.dataset_name, domain: c.domain, rows: cov.rows === undefined ? null : cov.rows, latest_inspection_date: cov.latest_inspection_date || null, native_system: k === "nyc" ? "Letter grades A/B/C with point scores" : k === "chicago" ? "Pass, Pass w/ Conditions, Fail, plus risk class 1 to 3" : k === "austin" ? "Numeric score 0 to 100, 70 is the passing floor" : "Placard status: Pass, Conditional Pass, Closure", zip_search: !!c.zipField };
+      });
+      const total = jurisdictions.reduce((a, j) => a + (j.rows || 0), 0);
+      const freshest = jurisdictions.filter((j) => j.latest_inspection_date).sort((a, b) => String(b.latest_inspection_date).localeCompare(String(a.latest_inspection_date)))[0];
+      return dataResult({ verdict: `Coverage: ${jurisdictions.length} cities, ${total.toLocaleString("en-US")} live inspection rows total. Freshest dataset: ${freshest ? freshest.city + " through " + freshest.latest_inspection_date : "unknown"}. Boston and other metros are not covered in v1; each city dataset and its latest date is listed below and rides on every other tool's payload.`, jurisdictions, total_rows: total, not_covered_note: "Boston publishes on CKAN, not Socrata, and is a v2 addition. Cities without open Socrata inspection data cannot be covered by this server.", coverage_fetched_at: data.fetched_at }, data);
+    },
+  },
+};
+// === END TOOLS =======================================================
