@@ -1,0 +1,1 @@
+{"d1": [], "script_name": "restaurant-risk-mcp", "vars": {}, "services": [{"binding": "API_TIERS", "service": "cah-api-tiers"}]}
