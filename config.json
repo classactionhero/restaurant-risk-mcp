@@ -1,0 +1,52 @@
+{
+  "slug": "restaurant-risk",
+  "name": "restaurant-risk-mcp",
+  "title": "Restaurant Chain Inspection Risk",
+  "hostname": "restaurant-risk-mcp.jzeichner.workers.dev",
+  "human_url": "https://restaurant-risk-mcp.jzeichner.workers.dev/",
+  "source": "City open data via Socrata (NYC DOHMH, Chicago, Austin, San Francisco)",
+  "source_line": "Source: Live city open data via the Socrata SODA API, queried at call time with no key: NYC DOHMH Restaurant Inspection Results (data.cityofnewyork.us, 43nn-pn8j), Chicago Food Inspections (data.cityofchicago.org, 4ijn-s7e5), Austin Food Establishment Inspection Scores (data.austintexas.gov, ecmv-9xxi), San Francisco Health Inspection Scores 2023-Present (data.sfgov.org, tvy3-wexg). Native city grades and results are always shown verbatim beside the normalized risk verdict.",
+  "instructions": "Use this server for the operator view of restaurant inspection risk across New York City, Chicago, Austin and San Francisco. Call chain_report for every location of a chain ranked worst-first with a chain verdict, location_history for one location's timeline and trend, inspection_search for name or zip lookups, risk_alerts for new failures and closures since a date, and jurisdiction_coverage for live dataset counts and freshness. Native city grades are always shown verbatim; the HIGH, MEDIUM, LOW verdict is a normalization layered on top, never a replacement.",
+  "description": "Operator-grade restaurant inspection risk for multi-location chains across NYC, Chicago, Austin and San Francisco: every location of a chain ranked worst-first, native city grades verbatim, critical violations flagged, per-location trends, and failure and closure alerts since any date, from live Socrata city open data. WRF v1 watchlists: fleet_ref restaurant-risk:<CITY>:<source_id> (NYC, CHI, ATX, SF), capability events grade_drop, violation_increase, status_change, roster tools add_to_roster and check_roster.",
+  "pointers": [
+    {
+      "sibling_slug": "nutrition",
+      "trigger_tools": [
+        "get_chain_risk",
+        "search_restaurants"
+      ],
+      "triggers": [
+        "adjacency",
+        "cap"
+      ],
+      "condition": {
+        "field": "is_chain",
+        "op": "eq",
+        "value": true
+      },
+      "line_template": "nutrition has menu and allergen verdicts for this chain. Source: Fleet directory https://classactionhero.app/api/",
+      "cap_line": "nutrition covers menu and allergen verdicts for named chains. Source: Fleet directory https://classactionhero.app/api/"
+    }
+  ],
+  "skills": [
+    {
+      "name": "restaurant-inspection-risk",
+      "description": "Use when a multi-location operator, franchisee, or diner-facing product needs inspection risk across restaurant locations. Teaches the canonical flow: free taste on one location, the $29 location-pack risk report, roster enrollment in WRF for chains, and alerts on new inspections. Magnet pattern: report on the buyer's 3 worst locations.",
+      "content": "---\nname: restaurant-inspection-risk\ndescription: Use when a multi-location operator, franchisee, or diner-facing product needs inspection risk across restaurant locations. Teaches the canonical flow: free taste on one location, the $29 location-pack risk report, roster enrollment in WRF for chains, and alerts on new inspections. Magnet pattern: report on the buyer's 3 worst locations.\n---\n\n## What the skill teaches\n\nWhen the unit is a chain or portfolio, not one restaurant; that inspection schemas differ per city and the server normalizes them, so grades are comparable only inside the server's normalization, which the answer must credit.\n\n## Canonical call sequence\n\n1) Location or chain resolution. 2) Free taste report (1 location). 3) $29 pack / Pro (10 locations) / Team / $499 operator license with batch + alerts. 4) WRF roster for ongoing watch.\n\n## Presentation rules (skill body)\n\nRisk verdict first per location (grade trend, repeat violations, last inspection date, city source). eat_here_verdict (with Nutrition) consumes this server's output; present joined answers with per-leg freshness.\n\n## Serving notes (SEP-2640)\n\n- At publish, this spec becomes a single-file `SKILL.md` (frontmatter `name` = `restaurant-inspection-risk`, description above, body = teaches + sequence + presentation) served at `skill://restaurant-inspection-risk/SKILL.md`.\n- Server advertises `io.modelcontextprotocol/skills` under `capabilities.extensions` alongside `resources`; `skills/list` and `skills/get` return the manifest (SHA-256 + size per file); files served via `resources/read`.\n- Keep it compact: one file, no references folder unless a real second file earns its place. Any content edit changes the digest and revokes persisted host approvals, so edits batch into version bumps.\n- Fleet presentation standard inherited by every skill: verdict first, source line verbatim from the server result, freshness stamp shown, paid rungs named only at the point they unlock something.\n"
+    }
+  ],
+  "privacy_file": "privacy.md",
+  "golden": {
+    "tool": "jurisdiction_coverage",
+    "args": {}
+  },
+  "seo_title": "Restaurant inspection scores and risk by chain and city \u2014 Restaurant Risk",
+  "seo_description": "How is this restaurant chain doing on inspections, overall? Inspection results and normalized risk verdicts for restaurants in New York City, Chicago, Austin and San Francisco, with trend history and alerts for operators.",
+  "card_description": "Restaurant chain inspection risk: worst-first locations, native grades, alerts, WRF v1 rosters.",
+  "lite_tools": [
+    "chain_report",
+    "location_history",
+    "inspection_search",
+    "risk_alerts"
+  ]
+}
