@@ -57,7 +57,7 @@ wrf-sample.json holds 4 real current locations, one per city
 Grocer Hyde Park ATX:12398720, ANDYTOWN COFFEE ROASTERS SF:90873).
 Push delivery rides the fleet alerts worker per
 ALERTS-INTEGRATION.md (webhook live-capable today; email blocked
-on the fleet Brevo authorized-IP step, a Jordan dashboard action).
+on the fleet Brevo authorized-IP step, an owner dashboard action).
 
 ## Registry
 
@@ -82,7 +82,7 @@ WRF wording lives in the server card, llms.txt and README.
 ## Blockers and open items
 
 - Email alert delivery: fleet-level Brevo authorized-IP step is
-  Jordan's (documented in ALERTS-INTEGRATION.md). Webhook alerts
+  the owner's (documented in ALERTS-INTEGRATION.md). Webhook alerts
   are live-capable. Not a blocker for the MCP itself.
 - Boston (CKAN) is the planned v2 city; skipped in v1 by design
   (see PREFLIGHT.md).
