@@ -1,0 +1,10 @@
+{
+  "name": "restaurant-risk",
+  "description": "Restaurant chain inspection risk: worst-first locations, native grades, alerts, WRF v1 rosters.",
+  "version": "1.0.0",
+  "mcpServers": {
+    "restaurant-risk": {
+      "httpUrl": "https://restaurant-risk-mcp.jzeichner.workers.dev/mcp"
+    }
+  }
+}
