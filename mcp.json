@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "restaurant-risk": {
+      "url": "https://restaurant-risk-mcp.jzeichner.workers.dev/mcp",
+      "type": "streamable-http"
+    }
+  }
+}
