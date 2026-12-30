@@ -1,0 +1,320 @@
+// === DATA LAYER (per-server: loadData + dataBlock) ===================
+// LIVE Socrata architecture: the Worker queries each city dataset at
+// call time (see PREFLIGHT.md for the D1-cap justification). loadData
+// returns the city config plus a coverage block (counts and latest
+// inspection dates) fetched live and cached in-isolate for 15 min.
+
+const CITIES = {
+  nyc: {
+    key: "nyc", city: "New York City", domain: "data.cityofnewyork.us",
+    dataset: "43nn-pn8j", dataset_name: "DOHMH New York City Restaurant Inspection Results",
+    nameField: "dba", idField: "camis", zipField: "zipcode",
+    dateField: "inspection_date",
+    select: "camis,dba,boro,building,street,zipcode,inspection_date,action,violation_code,critical_flag,score,grade,inspection_type",
+  },
+  chicago: {
+    key: "chicago", city: "Chicago", domain: "data.cityofchicago.org",
+    dataset: "4ijn-s7e5", dataset_name: "Food Inspections",
+    nameField: "dba_name", idField: "license_", zipField: "zip",
+    dateField: "inspection_date",
+    select: "inspection_id,dba_name,aka_name,license_,facility_type,risk,address,city,zip,inspection_date,inspection_type,results,violations",
+  },
+  austin: {
+    key: "austin", city: "Austin", domain: "data.austintexas.gov",
+    dataset: "ecmv-9xxi", dataset_name: "Food Establishment Inspection Scores",
+    nameField: "restaurant_name", idField: "facility_id", zipField: "zip_code",
+    dateField: "inspection_date",
+    select: "facility_id,restaurant_name,zip_code,inspection_date,score,address,process_description,inspectionscorecategory",
+  },
+  sf: {
+    key: "sf", city: "San Francisco", domain: "data.sfgov.org",
+    dataset: "tvy3-wexg", dataset_name: "Health Inspection Scores (2023-Present)",
+    nameField: "dba", idField: "permit_number", zipField: null,
+    dateField: "inspection_date",
+    select: "permit_number,dba,permit_type,street_address,inspection_date,facility_rating_status,violation_count",
+  },
+};
+const CITY_KEYS = Object.keys(CITIES);
+
+function todayISO() { return new Date().toISOString().slice(0, 10); }
+
+async function soda(city, params) {
+  const qs = new URLSearchParams(params).toString();
+  const url = `https://${city.domain}/resource/${city.dataset}.json?${qs}`;
+  const res = await fetch(url, {
+    headers: { "User-Agent": "restaurant-risk-mcp/1.0", Accept: "application/json" },
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!res.ok) throw new Error(`Socrata ${city.key} HTTP ${res.status}`);
+  return res.json();
+}
+
+async function fetchCoverage() {
+  const out = {};
+  for (const key of CITY_KEYS) {
+    const c = CITIES[key];
+    try {
+      const rows = await soda(c, {
+        "$select": `count(*) as n, max(${c.dateField}) as latest`,
+        "$where": `${c.dateField} <= '${todayISO()}T23:59:59'`,
+      });
+      const r = rows[0] || {};
+      out[key] = {
+        city: c.city, dataset: c.dataset, dataset_name: c.dataset_name,
+        domain: c.domain, rows: parseInt(r.n || "0", 10),
+        latest_inspection_date: r.latest ? String(r.latest).slice(0, 10) : null,
+      };
+    } catch (e) {
+      out[key] = { city: c.city, dataset: c.dataset, dataset_name: c.dataset_name, domain: c.domain, rows: null, latest_inspection_date: null, error: String(e.message || e) };
+    }
+  }
+  return out;
+}
+
+let CACHE = null;
+let CACHE_AT = 0;
+async function loadData(env) {
+  const now = Date.now();
+  if (!CACHE || now - CACHE_AT > DATA_TTL_MS) {
+    CACHE = { cities: CITIES, coverage: await fetchCoverage(), fetched_at: new Date().toISOString() };
+    CACHE_AT = now;
+  }
+  return CACHE;
+}
+function dataBlock(data) {
+  const cov = (data && data.coverage) || {};
+  const total = CITY_KEYS.reduce((a, k) => a + (cov[k] && cov[k].rows ? cov[k].rows : 0), 0);
+  return { mode: "live Socrata queries at call time", total_rows_all_cities: total, coverage: cov, coverage_fetched_at: data ? data.fetched_at : null };
+}
+async function dataBlockSafe(env) {
+  try { return dataBlock(await loadData(env)); } catch { return { mode: "live Socrata queries at call time", total_rows_all_cities: 0, coverage: {} }; }
+}
+
+// --- Name normalization and chain matching (rule in PREFLIGHT.md) ---
+function normalizeName(s) {
+  let t = String(s || "").toUpperCase();
+  t = t.replace(/['\u2019]/g, "");
+  t = t.replace(/[^A-Z0-9 ]+/g, " ");
+  t = t.replace(/\s+/g, " ").trim();
+  t = t.replace(/\s+(#|NO|NUMBER|STORE|UNIT)?\s*\d{1,6}$/, "");
+  return t.trim();
+}
+function chainMatches(dba, chainNorm) {
+  if (!chainNorm) return false;
+  const n = normalizeName(dba);
+  return n.includes(chainNorm) || chainNorm.includes(n);
+}
+function likeTerm(raw) {
+  // Socrata-side prefilter term: letters, digits and spaces only.
+  return normalizeName(raw).replace(/\s+/g, " ").trim();
+}
+// Name prefilter clause. DBA data keeps punctuation this server's
+// normalization strips (MCDONALD'S in the data vs MCDONALDS as the
+// normalized query), so a plain LIKE on the full normalized name
+// misses punctuated DBAs. The clause ORs the full term with a stem
+// (first word, max 8 chars); the JS post-filter then enforces the
+// full normalized match, so the stem only widens the prefilter.
+function nameClause(city, raw) {
+  const full = likeTerm(raw);
+  const stem = full.split(" ")[0].slice(0, 8);
+  const f = city.nameField;
+  if (!full) return "1=1";
+  if (stem === full) return `upper(${f}) like '%${escSoql(full)}%'`;
+  return `(upper(${f}) like '%${escSoql(full)}%' OR upper(${f}) like '%${escSoql(stem)}%')`;
+}
+function escSoql(s) { return String(s).replace(/'/g, "''"); }
+
+// --- Per-city native result to normalized risk -----------------------
+function riskRank(v) { return v === "HIGH" ? 3 : v === "MEDIUM" ? 2 : 1; }
+
+function nycRisk(row) {
+  const action = String(row.action || "");
+  const grade = String(row.grade || "").toUpperCase();
+  const score = row.score === undefined || row.score === "" ? null : parseFloat(row.score);
+  if (/closed by dohmh/i.test(action)) return "HIGH";
+  if (grade === "C") return "HIGH";
+  if (score !== null && score >= 28) return "HIGH";
+  if (grade === "B") return "MEDIUM";
+  if (score !== null && score >= 14) return "MEDIUM";
+  if (grade === "A") return "LOW";
+  if (score !== null) return "LOW";
+  return "MEDIUM"; // pending grade (N, Z, P) with no score yet
+}
+function chicagoRisk(row) {
+  const r = String(row.results || "");
+  if (/^Fail$/i.test(r) || /Out of Business/i.test(r)) return "HIGH";
+  if (/^Pass$/i.test(r)) return "LOW";
+  return "MEDIUM"; // Pass w/ Conditions, No Entry, Not Ready, others
+}
+function austinRisk(row) {
+  const s = parseFloat(row.score);
+  if (isNaN(s)) return "MEDIUM";
+  if (s < 70) return "HIGH";
+  if (s < 90) return "MEDIUM";
+  return "LOW";
+}
+function sfRisk(row) {
+  const r = String(row.facility_rating_status || "");
+  if (/closure/i.test(r)) return "HIGH";
+  if (/^Pass$/i.test(r)) return "LOW";
+  return "MEDIUM"; // Conditional Pass or any other status
+}
+function riskFor(cityKey, row) {
+  if (cityKey === "nyc") return nycRisk(row);
+  if (cityKey === "chicago") return chicagoRisk(row);
+  if (cityKey === "austin") return austinRisk(row);
+  return sfRisk(row);
+}
+function nativeResult(cityKey, row) {
+  if (cityKey === "nyc") return `Grade ${row.grade || "not yet graded"}, score ${row.score === undefined ? "n/a" : row.score}, action: ${row.action || "n/a"}`;
+  if (cityKey === "chicago") return `Results: ${row.results || "n/a"} (${row.risk || "risk class n/a"})`;
+  if (cityKey === "austin") return `Score ${row.score === undefined ? "n/a" : Math.round(parseFloat(row.score))} of 100, category ${row.inspectionscorecategory || "n/a"}`;
+  return `Facility rating status: ${row.facility_rating_status || "n/a"}`;
+}
+// Trend risk number: higher means worse.
+function trendRisk(cityKey, row) {
+  if (cityKey === "nyc") { const s = parseFloat(row.score); return isNaN(s) ? riskRank(nycRisk(row)) * 10 : s; }
+  if (cityKey === "austin") { const s = parseFloat(row.score); return isNaN(s) ? riskRank(austinRisk(row)) * 10 : 100 - s; }
+  return riskRank(riskFor(cityKey, row)) * 10;
+}
+function trendThreshold(cityKey) { return cityKey === "nyc" || cityKey === "austin" ? 5 : 10; }
+
+function chicagoViolationCount(text) {
+  if (!text) return 0;
+  const m = String(text).match(/(?:^|\|\s*)\d{1,2}\.\s/g);
+  return m ? m.length : (String(text).trim() ? 1 : 0);
+}
+
+function addressOf(cityKey, row) {
+  if (cityKey === "nyc") return `${row.building || ""} ${row.street || ""}, ${row.boro || ""}, NY ${row.zipcode || ""}`.replace(/\s+/g, " ").trim();
+  if (cityKey === "chicago") return `${row.address || ""}, ${row.city || "CHICAGO"}, IL ${row.zip || ""}`.trim();
+  if (cityKey === "austin") return String(row.address || "");
+  return String(row.street_address || "").replace(/\s+/g, " ").trim();
+}
+function nameOf(cityKey, row) {
+  if (cityKey === "nyc") return row.dba;
+  if (cityKey === "chicago") return row.dba_name;
+  if (cityKey === "austin") return row.restaurant_name;
+  return row.dba;
+}
+function zipOf(cityKey, row) {
+  if (cityKey === "nyc") return row.zipcode || null;
+  if (cityKey === "chicago") return row.zip || null;
+  if (cityKey === "austin") return row.zip_code ? String(row.zip_code).slice(0, 5) : null;
+  return null; // SF dataset publishes no postal code field
+}
+
+// --- WRF v1 (Watchlist Roster Format, fleet canonical: WRF.md) -------
+const CITY_CODE = { nyc: "NYC", chicago: "CHI", austin: "ATX", sf: "SF" };
+const CODE_CITY = { NYC: "nyc", CHI: "chicago", ATX: "austin", SF: "sf" };
+const CITY_STATE = { nyc: "NY", chicago: "IL", austin: "TX", sf: "CA" };
+const WRF_EVENTS = ["grade_drop", "violation_increase", "status_change"];
+const SIBLING_SERVERS = { "license-roster": "license-roster MCP server", "childcare": "childcare MCP server", "restaurant-risk": "restaurant-risk MCP server (this server)" };
+function fleetRefFor(cityKey, sourceId) { return `restaurant-risk:${CITY_CODE[cityKey]}:${sourceId}`; }
+function wrfRowFor(loc) {
+  return {
+    roster_id: "cust_unassigned",
+    entity: {
+      kind: "location",
+      fleet_ref: loc.fleet_ref,
+      display_name: loc.name,
+      jurisdiction: CITY_STATE[loc.city],
+      attributes: {
+        city: CITIES[loc.city].city, city_code: CITY_CODE[loc.city],
+        source_id: loc.source_id, address: loc.address, zip: loc.zip,
+        latest_inspection_date: loc.latest_inspection_date,
+        native_result: loc.native_result, risk_verdict: loc.risk_verdict,
+        critical_violations: loc.critical_violations, violations_count: loc.violations_count,
+      },
+    },
+    watch: { events: WRF_EVENTS.slice(), channels: ["webhook", "email"] },
+  };
+}
+function parseFleetRef(ref) {
+  const parts = String(ref || "").split(":");
+  if (parts.length < 3) return { error: `fleet_ref "${ref}" is not in the form <server>:<segment>:<id>.` };
+  const server = parts[0];
+  const sourceId = parts.slice(2).join(":");
+  if (!SIBLING_SERVERS[server]) return { error: `fleet_ref "${ref}" names unknown server "${server}". Known servers: ${Object.keys(SIBLING_SERVERS).join(", ")}.` };
+  return { server, segment: parts[1], sourceId };
+}
+async function lookupLocation(cityKey, sourceId) {
+  const c = CITIES[cityKey];
+  const rows = await soda(c, {
+    "$select": c.select,
+    "$where": `${c.idField}='${escSoql(sourceId)}' AND ${c.dateField} <= '${todayISO()}T23:59:59'`,
+    "$order": `${c.dateField} DESC`,
+    "$limit": "2000",
+  });
+  const locs = groupLocations(cityKey, rows);
+  return locs.length ? locs[0] : null;
+}
+
+// Group raw rows into locations, each with its latest inspection.
+// NYC rows are one per violation, so rows sharing camis + date are
+// one inspection and their Critical flags are counted.
+function groupLocations(cityKey, rows) {
+  const byLoc = new Map();
+  for (const row of rows) {
+    const c = CITIES[cityKey];
+    const locId = `${row[c.idField] || nameOf(cityKey, row)}|${addressOf(cityKey, row)}`;
+    if (!byLoc.has(locId)) byLoc.set(locId, { locId, rows: [] });
+    byLoc.get(locId).rows.push(row);
+  }
+  const locations = [];
+  for (const { locId, rows: lrows } of byLoc.values()) {
+    const dates = [...new Set(lrows.map((r) => String(r.inspection_date || "").slice(0, 10)))].sort();
+    const latestDate = dates[dates.length - 1];
+    const latestRows = lrows.filter((r) => String(r.inspection_date || "").slice(0, 10) === latestDate);
+    const head = latestRows[0];
+    let critical = null, violationsCount = null;
+    if (cityKey === "nyc") {
+      critical = latestRows.filter((r) => String(r.critical_flag || "").toLowerCase() === "critical").length;
+      violationsCount = latestRows.filter((r) => r.violation_code).length;
+    } else if (cityKey === "chicago") {
+      violationsCount = chicagoViolationCount(head.violations);
+    } else if (cityKey === "sf") {
+      violationsCount = head.violation_count === undefined ? null : parseInt(head.violation_count, 10);
+    }
+    const sourceId = String(head[CITIES[cityKey].idField] || "");
+    const loc = {
+      city: cityKey,
+      location_id: locId,
+      source_id: sourceId,
+      fleet_ref: sourceId ? fleetRefFor(cityKey, sourceId) : null,
+      name: nameOf(cityKey, head),
+      address: addressOf(cityKey, head),
+      zip: zipOf(cityKey, head),
+      latest_inspection_date: latestDate,
+      native_result: nativeResult(cityKey, head),
+      risk_verdict: riskFor(cityKey, head),
+      critical_violations: critical,
+      violations_count: violationsCount,
+      inspections_on_record: dates.length,
+      sample_violations: cityKey === "nyc"
+        ? latestRows.filter((r) => r.violation_code).slice(0, 3).map((r) => `${r.violation_code}: ${r.violation_description || ""}`.slice(0, 180))
+        : cityKey === "chicago" && head.violations ? [String(head.violations).slice(0, 400)] : [],
+    };
+    loc.wrf_row = loc.fleet_ref ? wrfRowFor(loc) : null;
+    locations.push(loc);
+  }
+  locations.sort((a, b) => riskRank(b.risk_verdict) - riskRank(a.risk_verdict) || String(b.latest_inspection_date).localeCompare(String(a.latest_inspection_date)));
+  return locations;
+}
+
+function coverageLine(data, cityKey) {
+  const cov = data && data.coverage && data.coverage[cityKey];
+  const c = CITIES[cityKey];
+  return cov
+    ? `${c.city} dataset ${c.dataset} (${c.dataset_name}), ${cov.rows === null ? "row count unavailable" : cov.rows.toLocaleString("en-US") + " rows"}, latest inspection ${cov.latest_inspection_date || "unknown"}`
+    : `${c.city} dataset ${c.dataset} (${c.dataset_name})`;
+}
+function resolveCities(arg) {
+  if (!arg) return CITY_KEYS.slice();
+  const k = String(arg).toLowerCase().trim();
+  if (k === "all") return CITY_KEYS.slice();
+  if (CITIES[k]) return [k];
+  const byName = CITY_KEYS.find((key) => CITIES[key].city.toLowerCase() === k);
+  return byName ? [byName] : null;
+}
+// === END DATA LAYER ==================================================
